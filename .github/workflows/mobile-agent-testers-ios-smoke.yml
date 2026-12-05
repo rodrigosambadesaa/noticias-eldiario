@@ -1,0 +1,127 @@
+name: Mobile news iOS smoke survey
+on:
+  push:
+    branches: [test/mobile-agent-testers-20261205]
+    paths: [.github/workflows/mobile-agent-testers-ios-smoke.yml]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    name: ${{ matrix.app.repo }} / iOS smoke
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        app:
+          - {"repo": "noticias-eldiario-ios", "revision": "06b43e56616639aa189afbdad6e54e68749f2fef", "app_id": "com.rodrigosambade.noticias.eldiario.ios"}
+          - {"repo": "noticias-elpais-ios", "revision": "bc0f309de06b58a6e6cd675599c98ca5c9c1e6c2", "app_id": "com.rodrigosambade.noticias.elpais.ios"}
+          - {"repo": "noticias-elplural-ios", "revision": "66dc6174f746b1e6200eea74985f951c24195529", "app_id": "com.rodrigosambade.noticias.elplural.ios"}
+          - {"repo": "noticias-infolibre-ios", "revision": "d14500f46b35dfbac0739903831b54c69c867242", "app_id": "com.rodrigosambade.noticias.infolibre.ios"}
+          - {"repo": "noticias-marca-ios", "revision": "019eb863538d19bfaa6cc766eb59941b2fca0216", "app_id": "com.rodrigosambade.noticias.marca.ios"}
+          - {"repo": "noticias-publico-ios", "revision": "51fbe52fc6cf5be63eb615a4822a19a6d07cb333", "app_id": "com.rodrigosambade.noticias.publico.ios"}
+          - {"repo": "practica-noticias-web-muy-interesante-ios", "revision": "98a83dfebc4473cb2342d177350f8dc17dd4722a", "app_id": "com.rodrigosambade.noticias.muyinteresante.ios"}
+    env:
+      APP_ID: ${{ matrix.app.app_id }}
+    steps:
+      - name: Checkout pinned public app source
+        uses: actions/checkout@v4
+        with:
+          repository: rodrigosambadesaa/${{ matrix.app.repo }}
+          ref: ${{ matrix.app.revision }}
+          path: src
+          persist-credentials: false
+      - name: Checkout pinned mobile-agent-testers
+        uses: actions/checkout@v4
+        with:
+          repository: pierridotite/mobile-agent-testers
+          ref: e21de04d4cc66a8e936309dc2a034dab7c5d4d75
+          path: harness
+          persist-credentials: false
+      - name: Prepare encryption key
+        working-directory: harness
+        run: |
+          cat > results_public.pem <<'PEM'
+          -----BEGIN PUBLIC KEY-----
+          MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAyhRe7NntC3K/mc4hjkC2
+          nsV66PFv0SCtiCs6faOLhgaGciNJ0a2auEo2CO6D/+9vkWAfDdT2HIlyCQQ7CqGE
+          qoUjb7SuSgRqBqnZarg7hPR96+pMf54iBKOoM7nF18gjNrnbNzNRzFBChUPel5ZR
+          2eFQ2s8slZndP+mKkh0SAc0iKrnaQsqwSFJWyMBf5g8PGRNDF9tFYeTvT0/bJgRL
+          zviEu+/WjD8WirW6xXLg74VqL7osluUeP4tdohS/wbftNjoAFl29JfKFsUS5SJ8G
+          d7g0Md9ni0B5zHqJSXUC9GCxcPrDZgQKMbs8zRhmwcprsILvG2nk+xy1nnNlwDFM
+          bQrAhdkuhZnWptL/CW00smTj3e44Ge/ZYUB62yCDZkRn2sgI8qUK9vawEs9X5855
+          WFLvjMD997WYkW0FQ/U8lvgKns7fKlOrRgfynohZMybdVeip6ldwPf6grYepnm04
+          IcZsE1bsj68K3QaShr4pp3MIy153Hj7rMpFoFYUYghZLAgMBAAE=
+          -----END PUBLIC KEY-----
+          PEM
+          mkdir -p results
+      - name: XcodeGen, AXe and Pillow
+        run: |
+          brew install xcodegen
+          brew install cameroncooke/axe/axe
+          python3 -m pip install --break-system-packages pillow
+      - name: Swift unit tests and simulator build (unsigned)
+        run: |
+          (
+            cd src
+            swift test --parallel
+            xcodegen generate --spec project.yml
+            xcodebuild -project NewsReaderIOS.xcodeproj -scheme NewsReaderIOS -destination 'generic/platform=iOS Simulator' -derivedDataPath build/DerivedData CODE_SIGNING_ALLOWED=NO build
+          ) > harness/results/build.log 2>&1
+      - name: Boot simulator with upstream mobile-agent-testers script
+        working-directory: harness
+        run: |
+          python3 scripts/ios/create_sim.py "iPhone SE (3rd generation)" 18 > "$RUNNER_TEMP/sim.env"
+          cat "$RUNNER_TEMP/sim.env" >> "$GITHUB_ENV"
+          UDID=$(grep '^UDID=' "$RUNNER_TEMP/sim.env" | cut -d= -f2)
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl spawn "$UDID" defaults write -g AppleLanguages -array es-ES
+          xcrun simctl spawn "$UDID" defaults write -g AppleLocale -string es_ES
+          xcrun simctl shutdown "$UDID"
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+      - name: Install and run deterministic smoke tests using upstream screenshot and gesture tools
+        working-directory: harness
+        run: |
+          xcrun simctl install "$UDID" ../src/build/DerivedData/Build/Products/Debug-iphonesimulator/NewsReaderIOS.app
+          mkdir -p results/ios-smoke
+          capture() {
+            local n="$1"
+            python3 scripts/ios/screen.py results/ios-smoke "$n" > "results/ios-smoke/$n.txt"
+            test -s "results/ios-smoke/$n.png"
+            axe describe-ui --udid "$UDID" > "results/ios-smoke/$n-tree.json"
+            python3 -c 'import json,sys; assert json.load(open(sys.argv[1])), "Empty accessibility tree"' "results/ios-smoke/$n-tree.json"
+            xcrun simctl spawn "$UDID" launchctl list | grep -F "$APP_ID" >/dev/null
+          }
+          xcrun simctl ui "$UDID" appearance light
+          xcrun simctl ui "$UDID" content_size large
+          xcrun simctl launch "$UDID" "$APP_ID"
+          sleep 12
+          capture 01-normal
+          bash scripts/ios/gesture.sh scroll down
+          capture 02-scroll
+          xcrun simctl ui "$UDID" appearance dark
+          xcrun simctl ui "$UDID" content_size accessibility-extra-extra-extra-large
+          bash scripts/ios/gesture.sh relaunch
+          capture 03-large-dark
+          bash scripts/ios/gesture.sh scroll down
+          capture 04-large-scroll
+          echo 'Smoke checks passed: launch, scrolling gestures, large text, dark appearance, relaunch, four screenshots and accessibility trees.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Encrypt reports using upstream tool
+        if: always()
+        working-directory: harness
+        run: bash scripts/encrypt_results.sh ios-smoke
+      - name: Upload encrypted evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-smoke-${{ matrix.app.repo }}
+          path: harness/results.enc/
+          retention-days: 14
+          if-no-files-found: error
+      - name: Shut down simulator
+        if: always() && env.UDID != ''
+        run: xcrun simctl shutdown "$UDID" || true
+
