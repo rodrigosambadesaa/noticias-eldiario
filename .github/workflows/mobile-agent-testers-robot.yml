@@ -1,0 +1,122 @@
+name: Mobile news app robot survey
+on:
+  push:
+    branches: [test/mobile-agent-testers-20261205]
+    paths: [.github/workflows/mobile-agent-testers-robot.yml]
+permissions:
+  contents: read
+jobs:
+  robot:
+    name: ${{ matrix.app.repo }} / ${{ matrix.persona.id }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 7
+      matrix:
+        app:
+          - {"repo": "noticias-eldiario", "revision": "af69d06c437bc8eb1433c14cea5a75d76c99b609", "app_id": "com.rodrigosambade.noticias.eldiario"}
+          - {"repo": "noticias-elpais", "revision": "8ffc7e16892230f15220814e1ae52abc643eea57", "app_id": "com.rodrigosambade.noticias.elpais"}
+          - {"repo": "noticias-elplural", "revision": "d2cce7fdbb81fd6abd07f0c3ed5552a70275e7b1", "app_id": "com.rodrigosambade.noticias.elplural"}
+          - {"repo": "noticias-infolibre", "revision": "c981792e41b138bd350076fac8fec619dbf111e6", "app_id": "com.rodrigosambade.noticias.infolibre"}
+          - {"repo": "noticias-marca", "revision": "b6df4930a832fab9ec872d52f0de83ceef866721", "app_id": "com.rodrigosambade.noticias.marca"}
+          - {"repo": "noticias-publico", "revision": "a53f8c055755b46cde1722b70fb2a54cfc59dfb8", "app_id": "com.rodrigosambade.noticias.publico"}
+          - {"repo": "practica-noticias-web-muy-interesante", "revision": "331e8602a033e38f4b49572c55470640af81654d", "app_id": "com.example.muyinteresante"}
+        persona:
+          - {id: malik, api: 34, profile: pixel_7, font_scale: "1.0", theme: dark, contrast: "false", locale: en-US, geo: "40.7128,-74.006"}
+          - {id: grace, api: 34, profile: pixel_7, font_scale: "2.0", theme: light, contrast: "true", locale: en-US, geo: "40.7128,-74.006"}
+    env:
+      JAVA_TOOL_OPTIONS: -XX:-UseBASE64Intrinsics
+    steps:
+      - name: Checkout exact public app source
+        uses: actions/checkout@v4
+        with:
+          repository: rodrigosambadesaa/${{ matrix.app.repo }}
+          ref: ${{ matrix.app.revision }}
+          path: src
+          persist-credentials: false
+      - name: Checkout pinned mobile-agent-testers
+        uses: actions/checkout@v4
+        with:
+          repository: pierridotite/mobile-agent-testers
+          ref: e21de04d4cc66a8e936309dc2a034dab7c5d4d75
+          path: harness
+          persist-credentials: false
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Prepare encryption key
+        working-directory: harness
+        run: |
+          cat > results_public.pem <<'PEM'
+          -----BEGIN PUBLIC KEY-----
+          MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAyhRe7NntC3K/mc4hjkC2
+          nsV66PFv0SCtiCs6faOLhgaGciNJ0a2auEo2CO6D/+9vkWAfDdT2HIlyCQQ7CqGE
+          qoUjb7SuSgRqBqnZarg7hPR96+pMf54iBKOoM7nF18gjNrnbNzNRzFBChUPel5ZR
+          2eFQ2s8slZndP+mKkh0SAc0iKrnaQsqwSFJWyMBf5g8PGRNDF9tFYeTvT0/bJgRL
+          zviEu+/WjD8WirW6xXLg74VqL7osluUeP4tdohS/wbftNjoAFl29JfKFsUS5SJ8G
+          d7g0Md9ni0B5zHqJSXUC9GCxcPrDZgQKMbs8zRhmwcprsILvG2nk+xy1nnNlwDFM
+          bQrAhdkuhZnWptL/CW00smTj3e44Ge/ZYUB62yCDZkRn2sgI8qUK9vawEs9X5855
+          WFLvjMD997WYkW0FQ/U8lvgKns7fKlOrRgfynohZMybdVeip6ldwPf6grYepnm04
+          IcZsE1bsj68K3QaShr4pp3MIy153Hj7rMpFoFYUYghZLAgMBAAE=
+          -----END PUBLIC KEY-----
+          PEM
+      - name: Build debug APK, retaining private log
+        run: |
+          mkdir -p harness/results
+          (
+            cd src
+            chmod +x gradlew
+            ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug
+          ) > harness/results/build.log 2>&1
+          cp src/app/build/outputs/apk/debug/app-debug.apk harness/app.apk
+      - name: Python dependency for screenshots
+        run: python3 -m pip install pillow
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Block known analytics hosts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq dnsmasq dnsutils
+          { printf 'listen-address=127.0.0.1\nbind-interfaces\nno-resolv\nserver=8.8.8.8\nserver=1.1.1.1\n'; for h in app.posthog.com eu.i.posthog.com us.i.posthog.com graph.facebook.com api.mixpanel.com api2.amplitude.com; do printf 'address=/%s/0.0.0.0\naddress=/%s/::\n' "$h" "$h"; done; } | sudo tee /etc/dnsmasq.d/block.conf >/dev/null
+          sudo systemctl restart dnsmasq
+      - name: Run upstream robot on Android emulator (no LLM)
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          PERSONA: ${{ matrix.persona.id }}
+          APP_ID: ${{ matrix.app.app_id }}
+          FONT_SCALE: ${{ matrix.persona.font_scale }}
+          THEME: ${{ matrix.persona.theme }}
+          INCREASE_CONTRAST: ${{ matrix.persona.contrast }}
+          LOCALE: ${{ matrix.persona.locale }}
+          GEO: ${{ matrix.persona.geo }}
+          DEVICE: Pixel 7, Android 14
+          BLOCK_HOSTS: app.posthog.com eu.i.posthog.com us.i.posthog.com graph.facebook.com api.mixpanel.com api2.amplitude.com
+          MAP: robot
+        with:
+          api-level: ${{ matrix.persona.api }}
+          target: google_apis
+          arch: x86_64
+          profile: ${{ matrix.persona.profile }}
+          ram-size: 4096M
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -dns-server 127.0.0.1
+          script: cd harness && bash scripts/android/run_agent.sh && python3 -c 'import json,os; p=json.load(open("results/"+os.environ["PERSONA"]+"/findings.json")); assert p["screens_found"], "Robot found no screens"; print("Screens:",len(p["screens_found"]),"Taps:",p["taps"],"Errors:",len(p["issues"]),"Blocked forms:",len(p["blocked"]),"Finished:",p["finished"])'
+      - name: Encrypt reports and build logs using upstream tool
+        if: always()
+        working-directory: harness
+        run: bash scripts/encrypt_results.sh robot
+      - name: Upload encrypted evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: robot-${{ matrix.app.repo }}-${{ matrix.persona.id }}
+          path: harness/results.enc/
+          retention-days: 14
+          if-no-files-found: error
+
